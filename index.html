@@ -1662,10 +1662,10 @@ kbd{background:#2C2E31;border:1px solid #3A3D41;border-radius:4px;padding:1px 6p
 <script>/* ===== asr.js ===== */
 /* =========================================================
    asr.js —— 语音识别引擎（讯飞开放平台 语音听写 IAT，浏览器直连）
-   设计要点：
-   · 密钥只存本机 localStorage，绝不写进代码、绝不提交到公开仓库
-   · 在浏览器内用 Web Crypto 做 HMAC-SHA256 签名，不经过任何第三方服务器
-   · 麦克风 PCM 直接以 WebSocket 帧推给讯飞，实时回字
+   · 密钥只存本机 localStorage，不写进代码、不进公开仓库
+   · WebCrypto 做 HMAC-SHA256 签名，直连 wss://iat-api.xfyun.cn
+   · AudioContext 必须在用户手势内同步创建（否则 iOS 会停在 suspended，一帧音频都发不出去）
+   · 会话句柄同步返回，随时能停；另有连接超时 / 收口超时 / 总兜底三层保险
    ========================================================= */
 (function (global) {
   'use strict';
@@ -1674,10 +1674,11 @@ kbd{background:#2C2E31;border:1px solid #3A3D41;border-radius:4px;padding:1px 6p
   const HOST = 'iat-api.xfyun.cn';
   const PATH = '/v2/iat';
   const RATE = 16000;
+  const FMT = 'audio/L16;rate=' + RATE;
 
   let cfg = null;
 
-  /* ---------------- 配置读写 ---------------- */
+  /* ---------------- 配置 ---------------- */
   function load() {
     if (cfg) return cfg;
     try { cfg = JSON.parse(localStorage.getItem(CFG_KEY) || 'null'); } catch (e) { cfg = null; }
@@ -1689,222 +1690,237 @@ kbd{background:#2C2E31;border:1px solid #3A3D41;border-radius:4px;padding:1px 6p
     try { localStorage.setItem(CFG_KEY, JSON.stringify(cfg)); } catch (e) {}
     return cfg;
   }
-  function clear() { cfg = null; localStorage.removeItem(CFG_KEY); }
+  function clear() { cfg = null; try { localStorage.removeItem(CFG_KEY); } catch (e) {} }
   function ready() {
     const c = load();
     return !!(c && c.on && c.appid && c.apikey && c.apisecret);
   }
 
-  /* ---------------- 工具 ---------------- */
+  /* ---------------- 签名工具 ---------------- */
   function b64(bytes) {
     let s = '';
     const u = new Uint8Array(bytes);
-    for (let i = 0; i < u.length; i += 0x8000) {
-      s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000));
-    }
+    for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000));
     return btoa(s);
   }
   function b64str(str) { return b64(new TextEncoder().encode(str).buffer); }
-
   async function hmacB64(message, secret) {
     const enc = new TextEncoder();
-    const key = await crypto.subtle.importKey('raw', enc.encode(secret),
-      { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    const key = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
     const sig = await crypto.subtle.sign('HMAC', key, enc.encode(message));
     return b64(sig);
   }
-
-  // 供离线自测：与外部实现比对同一输入的结果
+  function signBase(dateStr) { return 'host: ' + HOST + '\ndate: ' + dateStr + '\nGET ' + PATH + ' HTTP/1.1'; }
+  function authHeader(apikey, signature) {
+    return 'api_key="' + apikey + '", algorithm="hmac-sha256", headers="host date request-line", signature="' + signature + '"';
+  }
+  // 连接地址：authorization 头由 api_key / 算法 / 头清单 / 签名 拼成，再整体 base64
+  function wsUrl(apikey, apisecret, appid, dateStr) {
+    return hmacB64(signBase(dateStr), apisecret).then(function (signature) {
+      return 'wss://' + HOST + PATH +
+        '?authorization=' + encodeURIComponent(b64str(authHeader(apikey, signature))) +
+        '&date=' + encodeURIComponent(dateStr) + '&host=' + encodeURIComponent(HOST) +
+        '&appid=' + encodeURIComponent(appid);
+    });
+  }
   async function signForTest(appid, apikey, apisecret, dateStr) {
-    const signing = 'host: ' + HOST + '\ndate: ' + dateStr + '\nGET ' + PATH + ' HTTP/1.1';
-    const signature = await hmacB64(signing, apisecret);
-    const authOrigin = 'api_key="' + apikey + '", algorithm="hmac-sha256", ' +
-                       'headers="host date request-line", signature="' + signature + '"';
-    return { signature: signature, authorization: b64str(authOrigin), url: buildUrl(signature, dateStr, appid, apikey) };
+    const signature = await hmacB64(signBase(dateStr), apisecret);
+    return { signature: signature, authorization: b64str(authHeader(apikey, signature)),
+             url: 'wss://' + HOST + PATH + '?authorization=' + encodeURIComponent(b64str(authHeader(apikey, signature))) +
+                  '&date=' + encodeURIComponent(dateStr) + '&host=' + HOST + '&appid=' + appid };
   }
 
-  function buildUrl(signature, dateStr, appid, apikey) {
-    const authOrigin = 'api_key="' + apikey + '", algorithm="hmac-sha256", ' +
-                       'headers="host date request-line", signature="' + signature + '"';
-    return 'wss://' + HOST + PATH +
-      '?authorization=' + encodeURIComponent(b64str(authOrigin)) +
-      '&date=' + encodeURIComponent(dateStr) +
-      '&host=' + encodeURIComponent(HOST) +
-      '&appid=' + encodeURIComponent(appid);
-  }
+  const ERRORS = {
+    '10163': 'AppID 无效或拼写不对',
+    '10164': '权限不足：应用里没开通"语音听写（流式版）"',
+    '10105': '签名错误：APIKey / APISecret 抄错或串位',
+    '10106': '参数有误',
+    '10114': 'AppID 被禁用',
+    '11200': '免费额度未领取或已用完',
+    '100490': '未开通该服务',
+    '10203': '没有可用并发额度',
+    '10308': '没检测到有效语音'
+  };
 
-  /* ---------------- 采集 PCM 并降采样 ---------------- */
-  function int16LE(floatArr, rateIn) {
+  /* ---------------- PCM 采集 ---------------- */
+  function downsampleTo16k(floatArr, rateIn) {
     const ratio = rateIn / RATE;
     const outLen = Math.floor(floatArr.length / ratio);
     const out = new Int16Array(outLen);
     for (let i = 0; i < outLen; i++) {
-      const idx = Math.floor(i * ratio);
-      let v = floatArr[idx] == null ? 0 : floatArr[idx];
-      v = Math.max(-1, Math.min(1, v));
+      let v = floatArr[Math.floor(i * ratio)] || 0;
+      v = v < -1 ? -1 : (v > 1 ? 1 : v);
       out[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
     }
     return out;
   }
 
-  const ERRORS = {
-    '10163': 'AppID 无效或拼写不对',
-    '10164': '权限不足，检查应用是否开通了"语音听写（流式版）"',
-    '10105': '签名错误（APIKey / APISecret 不匹配）',
-    '10106': '参数有误',
-    '11200': '今日免费额度用完或未领取',
-    '10203': '没有可用的并发额度',
-    '10308': '识别超时，没听到有效语音',
-    '100490': '未开通服务'
-  };
-
-  /* ---------------- 一次识别 ----------------
-     onPartial(text) 实时中间结果
-     返回 Promise<string>（最终文字）
-     取消用 handle.cancel()                                        */
-  async function recognize(onPartial) {
-    if (!global.isSecureContext) throw new Error('需要在 https 页面里才能录音');
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('这个浏览器不支持录音');
-    if (!(global.crypto && global.crypto.subtle)) throw new Error('浏览器不支持 WebCrypto，无法签名');
-
+  /* =========================================================
+     一次识别。必须在用户手势里调用（内部同步建 AudioContext）
+     返回 { promise, stop(), cancel() } —— 句柄同步可用
+     ========================================================= */
+  function start(onPartial) {
     const c = load();
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true }
-    });
+    let settled = false, resolveOut, rejectOut;
+    const promise = new Promise(function (res, rej) { resolveOut = res; rejectOut = rej; });
 
-    const AC = global.AudioContext || global.webkitAudioContext;
-    const ctx = new AC();
-    if (ctx.state === 'suspended') { try { await ctx.resume(); } catch (e) {} }
-
-    const src = ctx.createMediaStreamSource(stream);
-    const proc = ctx.createScriptProcessor(4096, 1, 1);
-
-    const dateStr = new Date().toUTCString();
-    const signing = 'host: ' + HOST + '\ndate: ' + dateStr + '\nGET ' + PATH + ' HTTP/1.1';
-    const signature = await hmacB64(signing, c.apisecret);
-    const ws = new WebSocket(buildUrl(signature, dateStr, c.appid, c.apikey));
-
-    let finalText = '', firstSent = false, closed = false, stopFlag = false;
-    let pcmQueue = [];
-    const sendBuf = { bytes: new Uint8Array(0) };
-
-    function wsReady() {
-      return new Promise(function (res, rej) {
-        ws.onopen = res;
-        ws.onerror = function () { rej(new Error('连不上讯飞服务器（检查网络或被拦截）')); };
-        setTimeout(function () { rej(new Error('连接超时')); }, 8000);
-      });
-    }
-
-    ws.onmessage = function (ev) {
-      let msg;
-      try { msg = JSON.parse(ev.data); } catch (e) { return; }
-      const h = msg.header || {};
-      if (h.code !== 0 && h.code != null) {
-        finish();
-        fail(new Error((ERRORS[String(h.code)] || '识别失败') + '（代码 ' + h.code + '）'));
-        return;
-      }
-      const r = msg.data && msg.data.result;
-      if (r && r.ws) {
-        let seg = '';
-        r.ws.forEach(function (w) { (w.cw || []).forEach(function (cw) { seg += cw.w || ''; }); });
-        if (r.status === 2) finalText += seg; else onPartial && onPartial((finalText + seg).trim());
-      }
-      if (h.status === 2) { finish(); done(finalText.trim()); }
+    const S = {
+      ws: null, ctx: null, stream: null, src: null, proc: null,
+      ticker: null, firstSent: false, stopFlag: false, cancelled: false,
+      buf: new Uint8Array(0), finalText: '', live: ''
     };
-
-    let resolveOut, rejectOut;
-    const out = new Promise(function (res, rej) { resolveOut = res; rejectOut = rej; });
-    function done(t) { if (!closed) { closed = true; resolveOut(t); } cleanup(); }
-    function fail(e) { if (!closed) { closed = true; rejectOut(e); } cleanup(); }
 
     function cleanup() {
-      try { proc.disconnect(); } catch (e) {}
-      try { src.disconnect(); } catch (e) {}
-      stream.getTracks().forEach(function (t) { t.stop(); });
-      try { ctx.close(); } catch (e) {}
+      if (S.ticker) { clearInterval(S.ticker); S.ticker = null; }
+      if (S.connTimer) { clearTimeout(S.connTimer); S.connTimer = null; }
+      if (S.endTimer) { clearTimeout(S.endTimer); S.endTimer = null; }
+      if (S.watchdog) { clearTimeout(S.watchdog); S.watchdog = null; }
+      try { if (S.proc) S.proc.disconnect(); } catch (e) {}
+      try { if (S.src) S.src.disconnect(); } catch (e) {}
+      try { if (S.stream) S.stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {}
+      try { if (S.ctx) S.ctx.close(); } catch (e) {}
+      try { if (S.ws && S.ws.readyState <= 1) S.ws.close(); } catch (e) {}
     }
-    function finish() {
-      if (stopFlag) return;
-      stopFlag = true;
-      try {
-        ws.send(JSON.stringify({ header: { status: 2 }, data: { status: 2 } }));
-      } catch (e) {}
-    }
+    function succeed(text) { if (settled) return; settled = true; cleanup(); resolveOut((text || '').trim()); }
+    function fail(err) { if (settled) return; settled = true; cleanup(); rejectOut(err instanceof Error ? err : new Error(String(err))); }
 
+    // 总兜底：22 秒必须给个结论
+    S.watchdog = setTimeout(function () {
+      fail(new Error(S.firstSent ? '讯飞一直没回结果，已自动结束（多半是没开通服务或额度用完）'
+                                 : '麦克风一直没送出音频，已自动结束'));
+    }, 22000);
+
+    /* ---------- 发帧 ---------- */
+    function frame(status, audioB64) {
+      const p = { header: { app_id: c.appid, status: status },
+                  data: { status: status, format: FMT, encoding: 'raw', audio: audioB64 || '' } };
+      if (status === 0) {
+        p.parameter = { iat: { language: 'zh_cn', domain: 'iat', accent: 'mandarin',
+                               format: FMT, encoding: 'raw',
+                               result: { encoding: 'utf8', compress: 'raw' } } };
+      } else { p.header = { status: status }; }
+      return JSON.stringify(p);
+    }
     function pump() {
-      if (stopFlag) return;
-      if (ws.readyState !== 1) return;
-      if (!firstSent) {
-        firstSent = true;
-        ws.send(JSON.stringify({
-          header: { app_id: c.appid, status: 0 },
-          parameter: {
-            iat: {
-              language: 'zh_cn', domain: 'iat', accent: 'mandarin',
-              format: 'audio/L16;rate=' + RATE, encoding: 'raw',
-              result: { encoding: 'utf8', compress: 'raw' }, sample_rate: RATE, vite: 'speex-vad'
-            }
-          },
-          data: { status: 0, format: 'audio/L16;rate=' + RATE, encoding: 'raw', audio: '' }
-        }));
-        return;
+      if (!S.ws || S.ws.readyState !== 1 || S.stopFlag) return;
+      if (S.buf.byteLength === 0) return;
+      const take = Math.min(S.buf.byteLength, 1280);          // 40ms
+      const chunk = S.buf.subarray(0, take);
+      S.buf = S.buf.subarray(take);
+      const status = S.firstSent ? 1 : 0;
+      try { S.ws.send(frame(status, b64(chunk.buffer))); S.firstSent = true; } catch (e) {}
+    }
+    function sendEnd() {
+      if (S.ticker) { clearInterval(S.ticker); S.ticker = null; }
+      // 把剩下的音频一起发完再收口
+      while (S.buf.byteLength > 0 && S.ws && S.ws.readyState === 1) pump();
+      if (S.ws && S.ws.readyState === 1) {
+        try {
+          if (!S.firstSent) { S.ws.send(frame(0, '')); }
+          S.ws.send(JSON.stringify({ header: { status: 2 }, data: { status: 2, format: FMT, encoding: 'raw', audio: '' } }));
+        } catch (e) {}
       }
-      // 每次最多送 1280 字节（40ms）
-      const need = 1280;
-      let have = sendBuf.bytes.byteLength;
-      if (have < need) return;
-      const chunk = sendBuf.bytes.subarray(0, need);
-      sendBuf.bytes = sendBuf.bytes.subarray(need);
-      ws.send(JSON.stringify({
-        header: { status: 1 },
-        data: { status: 1, format: 'audio/L16;rate=' + RATE, encoding: 'raw', audio: b64(chunk.buffer) }
-      }));
     }
 
-    proc.onaudioprocess = function (e) {
-      if (stopFlag) return;
-      const input = e.inputBuffer.getChannelData(0);
-      const pcm = int16LE(input, ctx.sampleRate);
-      const merged = new Uint8Array(sendBuf.bytes.byteLength + pcm.byteLength);
-      merged.set(sendBuf.bytes, 0);
-      merged.set(new Uint8Array(pcm.buffer), sendBuf.bytes.byteLength);
-      sendBuf.bytes = merged;
-    };
-    src.connect(proc);
-    proc.connect(ctx.destination);
-
-    try { await wsReady(); }
-    catch (e) { cleanup(); try { ws.close(); } catch (x) {} throw e; }
-
-    const ticker = setInterval(pump, 40);
-    // 兜底：60 秒自动收口
-    const hardStop = setTimeout(function () { finish(); }, 60000);
-
-    return {
-      promise: out.then(function (t) { clearInterval(ticker); clearTimeout(hardStop); return t; }),
-      stop: function () { clearInterval(ticker); clearTimeout(hardStop); finish(); },
-      cancel: function () {
-        clearInterval(ticker); clearTimeout(hardStop); stopFlag = true;
-        try { ws.close(); } catch (e) {}
-        done('');
+    /* ---------- 收结果 ---------- */
+    function onMessage(ev) {
+      let m;
+      try { m = JSON.parse(ev.data); } catch (e) { return; }
+      const h = m.header || {};
+      if (h.code !== 0 && h.code != null) {
+        return fail(new Error((ERRORS[String(h.code)] || '讯飞返回错误') + '（代码 ' + h.code + '）'));
       }
-    };
+      const r = m.data && m.data.result;
+      if (r && r.ws) {
+        let seg = '';
+        r.ws.forEach(function (w) { (w.cw || []).forEach(function (cw) { seg += (cw.w || ''); }); });
+        if (r.status === 2) { S.finalText += seg; S.live = ''; }
+        else S.live = seg;
+        const now = (S.finalText + S.live).trim();
+        if (now) { S.lastText = now; onPartial && onPartial(now); }
+      }
+      if (h.status === 2) succeed((S.finalText + S.live) || S.lastText || '');
+    }
+
+    /* ---------- 初始化 ---------- */
+    // AudioContext 必须在这里同步创建（此刻仍在用户手势的调用栈里）
+    const AC = global.AudioContext || global.webkitAudioContext;
+    if (!AC) { fail(new Error('这个浏览器不支持 Web Audio')); return controller(); }
+    try { S.ctx = new AC(); } catch (e) { fail(new Error('音频上下文创建失败：' + e.message)); return controller(); }
+    if (S.ctx.state === 'suspended') { try { S.ctx.resume(); } catch (e) {} }
+
+    if (!global.isSecureContext) { fail(new Error('需要在 https 页面里才能录音')); return controller(); }
+    if (!(global.crypto && global.crypto.subtle)) { fail(new Error('浏览器不支持 WebCrypto，无法签名')); return controller(); }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { fail(new Error('这个浏览器不支持录音')); return controller(); }
+
+    navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } })
+      .then(function (stream) {
+        if (settled) { stream.getTracks().forEach(function (t) { t.stop(); }); return; }
+        S.stream = stream;
+        S.src = S.ctx.createMediaStreamSource(stream);
+        S.proc = S.ctx.createScriptProcessor(4096, 1, 1);
+        S.proc.onaudioprocess = function (e) {
+          if (S.stopFlag || settled) return;
+          const f = e.inputBuffer.getChannelData(0);
+          const pcm = downsampleTo16k(f, S.ctx.sampleRate);
+          const merged = new Uint8Array(S.buf.byteLength + pcm.byteLength);
+          merged.set(S.buf, 0);
+          merged.set(new Uint8Array(pcm.buffer), S.buf.byteLength);
+          S.buf = merged;
+        };
+        // iOS 上 ScriptProcessor 需要接到输出端才会被驱动
+        S.src.connect(S.proc);
+        try { S.proc.connect(S.ctx.destination); } catch (e) { S.proc.connect(S.ctx.createGain()); }
+
+        const dateStr = new Date().toUTCString();
+        return wsUrl(c.apikey, c.apisecret, c.appid, dateStr).then(function (url) {
+          if (settled) return;
+          const ws = new WebSocket(url);
+          S.ws = ws;
+          ws.onopen = function () { if (!settled) S.ticker = setInterval(pump, 40); };
+          ws.onmessage = onMessage;
+          ws.onerror = function () { fail(new Error('连不上讯飞服务器（网络或代理拦截）')); };
+          ws.onclose = function () { if (!settled) fail(new Error('连接被中断')); };
+          S.connTimer = setTimeout(function () {
+            if (!S.firstSent) fail(new Error('连接讯飞超时（检查密钥是否填对）'));
+          }, 9000);
+        });
+      })
+      .catch(function (e) {
+        if (e && (e.name === 'NotAllowedError' || e.name === 'PermissionDeniedError')) fail(new Error('没拿到麦克风权限，去浏览器/系统设置里允许'));
+        else if (e && e.name === 'NotFoundError') fail(new Error('找不到可用的麦克风设备'));
+        else fail(e);
+      });
+
+    function controller() {
+      return {
+        promise: promise,
+        stop: function () {
+          if (settled || S.stopFlag) return;
+          S.stopFlag = true;
+          sendEnd();
+          // 收口后 4 秒还没等到最终结果就自己判定
+          S.endTimer = setTimeout(function () {
+            const got = (S.finalText + S.live) || S.lastText || '';
+            if (got) succeed(got);
+            else fail(new Error('没识别到内容，再按住说一次，声音大一点'));
+          }, 4000);
+        },
+        cancel: function () { S.cancelled = true; S.stopFlag = true; succeed(''); }
+      };
+    }
+    return controller();
   }
 
-  /* ---------------- 注册为全局语音引擎 ---------------- */
+  // 兼容旧的调用方式
+  function recognize(onPartial) { return Promise.resolve(start(onPartial)); }
+
   function install() {
-    if (!global.Voice || !global.Voice.setCloudASR) return;
-    // Voice 的 setCloudASR 接收录音 blob；这里改成流式，所以另外提供一个流式句柄
-    global.Voice.cloudReady = ready;
+    if (global.Voice) global.Voice.cloudReady = ready;
   }
 
-  global.ASR = {
-    load, save, clear, ready, recognize, signForTest,
-    HOST, PATH,
-    install
-  };
+  global.ASR = { load, save, clear, ready, start, recognize, signForTest,
+                 HOST, PATH, install, _f: { downsampleTo16k: downsampleTo16k } };
   install();
 })(window);
 
@@ -2639,7 +2655,15 @@ kbd{background:#2C2E31;border:1px solid #3A3D41;border-radius:4px;padding:1px 6p
 
     function begin(ev) {
       if (started) return;
+      const c = (window.ASR && ASR.load()) || null;
+      const filled = !!(c && c.appid && c.apikey && c.apisecret);
       const useASR = !!(window.ASR && ASR.ready());
+      // 填了密钥但没开开关 —— 单独告诉他，不然只会以为是"不支持语音"
+      if (filled && !useASR) {
+        UI.toast('密钥填了但没开启，去「我的 → 语音识别引擎」打开开关');
+        App.go('me'); setTimeout(function () { App.meAction('asr'); }, 260);
+        return;
+      }
       // 既没有网页语音识别、也没配云端识别时，按住只会录完发现没人转文字 —— 别让人白按
       if (!useASR && !Voice.caps().speech && !Voice.hasCloud()) { dictationHint(); return; }
       started = true; holding = true; cancelFlag = false; lastSpoken = '';
@@ -2648,22 +2672,18 @@ kbd{background:#2C2E31;border:1px solid #3A3D41;border-radius:4px;padding:1px 6p
 
       if (useASR) {
         live.textContent = '正在听…';
-        ASR.recognize(function (t) {
-          if (t) { lastSpoken = t; if (!cancelFlag) live.textContent = t; }
-        }).then(function (h) {
-          asrHandle = h;
-          h.promise.then(function (text) {
-            asrHandle = null; hideMask(); started = false;
-            if (cancelFlag) { cancelFlag = false; UI.toast('已取消'); return; }
-            if (text) handle(text);
-            else say('没听清，再说一次？例如「中午吃饭三十五」。');
-          }).catch(function (e) {
-            asrHandle = null; hideMask(); started = false;
-            say('识别没成功：' + ((e && e.message) || e));
-          });
+        let sess;
+        try { sess = ASR.start(function (t) { if (t) { lastSpoken = t; if (!cancelFlag) live.textContent = t; } }); }
+        catch (e) { hideMask(); started = false; say('启动识别失败：' + ((e && e.message) || e)); return; }
+        asrHandle = sess;                       // 句柄立刻可停，不会关不掉
+        sess.promise.then(function (text) {
+          asrHandle = null; hideMask(); started = false;
+          if (cancelFlag) { cancelFlag = false; UI.toast('已取消'); return; }
+          if (text) handle(text);
+          else say('没听清，再说一次？例如「中午吃饭三十五」。');
         }).catch(function (e) {
-          hideMask(); started = false;
-          say('没法开始录音：' + ((e && e.message) || e));
+          asrHandle = null; hideMask(); started = false;
+          say('识别没成功：' + ((e && e.message) || e));
         });
         return;
       }
@@ -3432,7 +3452,8 @@ kbd{background:#2C2E31;border:1px solid #3A3D41;border-radius:4px;padding:1px 6p
 
   /* ---------- 语音识别配置（密钥只存本机） ---------- */
   function asrPanel() {
-    const c = (window.ASR && ASR.load()) || { appid: '', apikey: '', apisecret: '', on: false };
+    if (!window.ASR) { UI.toast('语音模块没加载成功，请刷新页面重试'); return; }
+    const c = ASR.load() || { appid: '', apikey: '', apisecret: '', on: false };
     const wrap = UI.el('div');
     wrap.innerHTML =
       '<div style="font-size:12.5px;color:#777;line-height:1.7;margin-bottom:12px">' +
@@ -3457,10 +3478,15 @@ kbd{background:#2C2E31;border:1px solid #3A3D41;border-radius:4px;padding:1px 6p
     UI.$('[data-toggle]', wrap).onclick = function () { on = !on; repaint(); };
 
     UI.$('[data-save]', wrap).onclick = function () {
-      ASR.save({ appid: UI.$('#aAppid', wrap).value, apikey: UI.$('#aKey', wrap).value,
-                 apisecret: UI.$('#aSecret', wrap).value, on: on });
+      const a = UI.$('#aAppid', wrap).value.trim();
+      const k = UI.$('#aKey', wrap).value.trim();
+      const s = UI.$('#aSecret', wrap).value.trim();
+      // 三个值都填了就自动开启，别让人以为保存完就好了
+      const willOn = (a && k && s) ? true : on;
+      ASR.save({ appid: a, apikey: k, apisecret: s, on: willOn });
       UI.sheetCloseCbReset(); UI.closeSheet(); renderMe();
-      UI.toast(ASR.ready() ? '已启用按住说话' : '已保存（未开启）');
+      if (!(a && k && s)) UI.toast('三项填全才能启用');
+      else UI.toast('已启用，回聊天页按住 🎙️ 试试');
     };
 
     let testHandle = null;
@@ -3468,19 +3494,18 @@ kbd{background:#2C2E31;border:1px solid #3A3D41;border-radius:4px;padding:1px 6p
       ASR.save({ appid: UI.$('#aAppid', wrap).value, apikey: UI.$('#aKey', wrap).value,
                  apisecret: UI.$('#aSecret', wrap).value, on: true });
       const box = UI.$('#aMsg', wrap);
-      box.textContent = '正在录音，请说一句"中午吃饭三十五"…（最长 6 秒自动结束）';
-      ASR.recognize(function (t) { if (t) box.textContent = '听到：' + t; }).then(function (h) {
-        testHandle = h;
-        const killer = setTimeout(function () { if (testHandle) testHandle.stop(); }, 6000);
-        h.promise.then(function (text) {
-          clearTimeout(killer); testHandle = null;
-          box.textContent = text ? ('✅ 识别成功：' + text) : '⚠️ 连上了但没识别出内容，再点一次说清楚点';
-          on = true; repaint(); renderMe();
-        }).catch(function (e) {
-          clearTimeout(killer); testHandle = null;
-          box.textContent = '❌ ' + ((e && e.message) || e);
-        });
+      box.textContent = '正在录音，请说一句"中午吃饭三十五"…（最长 8 秒自动结束）';
+      let h;
+      try { h = ASR.start(function (t) { if (t) box.textContent = '听到：' + t; }); }
+      catch (e) { box.textContent = '❌ ' + ((e && e.message) || e); return; }
+      testHandle = h;
+      const killer = setTimeout(function () { if (testHandle) testHandle.stop(); }, 8000);
+      h.promise.then(function (text) {
+        clearTimeout(killer); testHandle = null;
+        box.textContent = text ? ('✅ 识别成功：' + text) : '⚠️ 连上了但没识别出内容，再点一次说清楚点';
+        on = true; repaint(); renderMe();
       }).catch(function (e) {
+        clearTimeout(killer); testHandle = null;
         box.textContent = '❌ ' + ((e && e.message) || e);
       });
     };
