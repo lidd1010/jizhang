@@ -1,0 +1,14 @@
+{
+  "name": "记账小助手",
+  "short_name": "记账",
+  "description": "仿微信的语音记账助理：说一声就自动分类入账，随时看账单和统计",
+  "start_url": ".",
+  "display": "standalone",
+  "background_color": "#EDEDED",
+  "theme_color": "#07C160",
+  "icons": [
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}
